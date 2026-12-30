@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crono video</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #15181a; --panel: #1e2326; --edge: #343b40; --text: #eceff0; --soft: #a5b0b6;
+    --line: #ff5a4f; --go: #b7e34a; --go-text: #182000; --warn: #ffc857;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 20px; padding: 10px 16px; border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  h2 { font-size: 20px; margin: 0; font-weight: 600; text-wrap: balance; }
+  h3 { font-size: 15px; margin: 20px 0 8px; }
+  p { margin: 6px 0; max-width: 70ch; }
+  nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--edge); border-radius: 6px;
+           padding: 6px 12px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--soft); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--go); outline-offset: 2px; }
+  button.main { background: var(--go); color: var(--go-text); border-color: var(--go); font-weight: 600; }
+  nav button { background: none; border-color: transparent; color: var(--soft); }
+  nav button[aria-current=step] { background: var(--panel); border-color: var(--edge); color: var(--text); }
+  nav small, .soft { color: var(--soft); }
+  main { flex: 1; min-height: 0; display: flex; }
+  #side { width: 250px; overflow: auto; border-right: 1px solid var(--edge); padding: 12px; flex: none; }
+  #work { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 12px 16px; gap: 10px; overflow: auto; }
+  #top { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+  #stage { flex: 1; min-height: 240px; position: relative; background: #000; border-radius: 6px; overflow: hidden; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+  #tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  kbd { font: 12px system-ui, sans-serif; color: var(--soft); border: 1px solid var(--edge); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
+  button.main kbd { color: inherit; border-color: currentColor; }
+  #notice { padding: 8px 16px; margin: 0; max-width: none; border-bottom: 1px solid var(--edge); }
+  #hint { min-height: 1.5em; margin: 0; }
+  .error { color: var(--warn); }
+  .item { display: flex; justify-content: space-between; width: 100%; text-align: left; background: none; border-color: transparent; padding: 4px 8px; }
+  .item[aria-current=true] { background: var(--panel); border-color: var(--edge); }
+  .item span:last-child { color: var(--soft); white-space: nowrap; }
+  .item.done span:last-child { color: var(--go); }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 14px 6px 0; text-align: left; border-bottom: 1px solid var(--edge); }
+  th { color: var(--soft); font-weight: 500; }
+  td.num, th.num { text-align: right; }
+  .excluded td { color: var(--soft); text-decoration: line-through; }
+  .excluded td:last-child { text-decoration: none; }
+  pre { white-space: pre-wrap; font: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Crono video <span id="date" class="soft"></span></h1>
+  <nav id="steps" aria-label="Passi"></nav>
+</header>
+<p id="notice" class="error" role="alert" hidden></p>
+<main>
+  <aside id="side" aria-label="Elenco"></aside>
+  <section id="work">
+    <div id="top"><h2 id="title">Apro la giornata…</h2><span id="info" class="soft"></span></div>
+    <div id="stage"><canvas id="view" aria-label="Fotogramma"></canvas></div>
+    <div id="panel" hidden></div>
+    <p id="hint" role="status"></p>
+    <div id="tools"></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const n = Object.assign(document.createElement(tag), props);
+  n.append(...kids);
+  return n;
+};
+const it = (v, d = 2) => v == null ? "–" : v.toFixed(d).replace(".", ",");
+const LINES = { A: "partenza", B: "intertempo", C: "arrivo" };
+const STEPS = ["Battiti", "Fischi", "Linee", "Passaggi", "Risultati"];
+
+const DOUBLE_CLICK_MS = 350, MAX_GAP = 3; // MAX_GAP come nel server
+
+let state, step = 0, item = 0, frame = 0, clicks = [], polling = null, saves = 0, lastClick = 0;
+
+/* ---------- dati ---------- */
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} :
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.errore || "Errore del programma");
+  return data;
+}
+async function save(sezione, chiave, valore) {
+  saves++;
+  try {
+    state = await call("/api/marcature", { sezione, chiave, valore });
+    saves++;
+    say("");
+    return true;
+  } catch (e) { say(e.message, true); return false; }
+}
+function say(text, isError = false) {
+  $("hint").textContent = text;
+  $("hint").className = isError ? "error" : "";
+}
+
+/* ---------- elenchi di cose da fare ---------- */
+const queues = {
+  0: () => state.calibrazione.flatMap(c => c.battiti.map((i, n) => ({
+    video: "calibrazione/" + c.id, start: i, n, group: c.id, name: `Battito ${n + 1}`, id: c.id, done: c.clic[n] != null }))),
+  2: () => state.giri.flatMap(g => g.linee.map(l => ({
+    video: `${g.nome}/${l}`, lap: g, line: l, group: g.nome, name: `Linea ${l}, ${LINES[l]}`,
+    start: near(g, l), done: !!state.linee[`${g.nome}/${l}`] }))),
+  3: () => state.giri.flatMap(g => g.giocatori.flatMap((p, k) => g.linee.map(l => {
+    const key = `${g.nome}/${l}/${p.n}`, mark = state.passaggi[key], c = state.candidati[key];
+    return { video: `${g.nome}/${l}`, key, line: l, n: p.n, mark, cand: c, heard: g.fischi[l][p.n] != null,
+      group: `${g.nome} · ${k + 1}. ${p.atleta}`, name: `Linea ${l}`, lap: g, order: k,
+      start: mark?.prima?.i ?? c?.i ?? near(g, l, p.n), done: !!mark, missing: !!mark?.mancante };
+  }))),
+};
+const queue = () => queues[step] ? queues[step]() : [];
+const near = (g, l, n) => g.fischi_i[l][n] ?? g.fischi_i[l].find(i => i != null) ?? 0; // fotogramma del fischio
+function lineAt(video, n) {
+  const all = (state.linee[video] || []).filter(e => e.da_fischio <= n);
+  return all.length ? all.reduce((a, b) => b.da_fischio >= a.da_fischio ? b : a).punti : null;
+}
+const distance = (p, [a, b]) => p.x - (a[0] + (b[0] - a[0]) * (p.y - a[1]) / (b[1] - a[1]));
+
+/* ---------- fotogramma ---------- */
+const images = new Map();
+let shown = null;
+function image(video, i) {
+  const url = `/api/fotogramma?video=${encodeURIComponent(video)}&i=${i}`;
+  if (!images.has(url)) {
+    if (images.size > 40) images.delete(images.keys().next().value);
+    const img = new Image();
+    img.ready = new Promise((ok, no) => { img.onload = () => ok(img); img.onerror = () => { images.delete(url); no(new Error("Fotogramma non leggibile")); }; });
+    img.ready.catch(() => {});
+    img.src = url;
+    images.set(url, img);
+  }
+  return images.get(url).ready;
+}
+async function go(i) {
+  const q = queue()[item];
+  if (!q) return;
+  frame = Math.max(0, Math.min(state.video[q.video].n - 1, i));
+  const want = frame, video = q.video;
+  info();
+  try {
+    const img = await image(video, want);
+    if (want !== frame || queue()[item]?.video !== video) return; // nel frattempo si è andati oltre
+    shown = Object.assign(img, { video, index: want });
+    draw();
+    for (const d of [1, -1, 2, -2]) if (want + d >= 0 && want + d < state.video[video].n) image(video, want + d).catch(() => {});
+  } catch (e) { say(e.message, true); }
+}
+function fit() {
+  const c = $("view"), r = c.getBoundingClientRect(), k = devicePixelRatio || 1;
+  if (c.width !== Math.round(r.width * k) || c.height !== Math.round(r.height * k)) { c.width = Math.round(r.width * k); c.height = Math.round(r.height * k); }
+  const s = shown ? Math.min(r.width / shown.naturalWidth, r.height / shown.naturalHeight) : 1;
+  return { k, s, x: shown ? (r.width - shown.naturalWidth * s) / 2 : 0, y: shown ? (r.height - shown.naturalHeight * s) / 2 : 0, r };
+}
+function draw() {
+  const c = $("view"), g = c.getContext("2d"), f = fit();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, c.width, c.height);
+  if (!shown || ![0, 2, 3].includes(step)) return;
+  g.setTransform(f.k * f.s, 0, 0, f.k * f.s, f.k * f.x, f.k * f.y);
+  g.drawImage(shown, 0, 0);
+  const px = 1 / f.s, q = queue()[item], h = shown.naturalHeight;
+  const pts = step === 2 ? (clicks.length === 2 ? clicks.map(p => [p.x, p.y]) : clicks.length ? null : lineAt(q.video, fromWhistle())) :
+              step === 3 ? lineAt(q.video, q.n) : null;
+  if (pts && pts[0][1] !== pts[1][1]) {
+    const at = y => pts[0][0] + (pts[1][0] - pts[0][0]) * (y - pts[0][1]) / (pts[1][1] - pts[0][1]);
+    g.strokeStyle = getComputedStyle(document.body).getPropertyValue("--line"); g.lineWidth = 1.5 * px;
+    g.beginPath(); g.moveTo(at(0), 0); g.lineTo(at(h), h); g.stroke();
+  }
+  for (const p of clicks) {
+    const here = step !== 3 || p.i === frame;
+    g.globalAlpha = here ? 1 : .45;
+    g.lineWidth = 3.5 * px; g.strokeStyle = "#000"; ring(g, p, px); g.lineWidth = 1.5 * px; g.strokeStyle = "#fff"; ring(g, p, px);
+    g.globalAlpha = 1;
+  }
+}
+function ring(g, p, px) {
+  g.beginPath(); g.arc(p.x, p.y, 9 * px, 0, 7); g.moveTo(p.x - 4 * px, p.y); g.lineTo(p.x + 4 * px, p.y);
+  g.moveTo(p.x, p.y - 4 * px); g.lineTo(p.x, p.y + 4 * px); g.stroke();
+}
+$("view").addEventListener("pointerdown", e => {
+  const q = queue()[item];
+  // il clic vale solo sul fotogramma che si sta vedendo, e un doppio clic vale uno
+  if (!shown || !q || e.button || shown.index !== frame || shown.video !== q.video) return;
+  if (performance.now() - lastClick < DOUBLE_CLICK_MS) return;
+  lastClick = performance.now();
+  const f = fit(), x = (e.clientX - f.r.left - f.x) / f.s, y = (e.clientY - f.r.top - f.y) / f.s;
+  if (x < 0 || y < 0 || x > shown.naturalWidth || y > shown.naturalHeight) return;
+  if (step === 2) clickLine({ x, y }); else if (step === 3) clickChest({ i: frame, x, y });
+});
+new ResizeObserver(draw).observe($("stage"));
+
+/* ---------- clic ---------- */
+function clickLine(p) {
+  clicks = clicks.length === 1 ? [clicks[0], p] : [p];
+  if (clicks.length === 1) say("Ora clicca il cono lontano.");
+  else if (Math.abs(clicks[0].y - p.y) < 5) { clicks = [clicks[0]]; say("I due coni devono stare ad altezze diverse. Riclicca il cono lontano.", true); }
+  else say("Controlla che la linea passi sui due coni, poi conferma.");
+  draw(); tools();
+}
+function pair() { // l'ultimo clic e quello più vicino dall'altro lato della linea
+  const q = queue()[item], line = q && lineAt(q.video, q.n);
+  if (!line) return null;
+  const last = clicks.at(-1);
+  const other = clicks.slice(0, -1).filter(c => distance(c, line) * distance(last, line) <= 0 && distance(c, line) !== distance(last, line))
+    .sort((a, b) => Math.abs(a.i - last.i) - Math.abs(b.i - last.i))[0];
+  return other ? [other, last].sort((a, b) => a.i - b.i) : null;
+}
+function clickChest(p) {
+  const q = queue()[item], line = lineAt(q.video, q.n);
+  if (!line) return say("Prima disegna la linea di questo video, al passo Linee.", true);
+  if (!q.heard) return say("Su questo telefono il fischio non si riconosce: segna mancante.", true);
+  clicks = [...clicks.filter(c => c.i !== p.i && Math.abs(c.i - p.i) <= MAX_GAP), p]; // i clic lontani erano di un altro tentativo
+  if (pair()) { say("Passaggio trovato. Conferma per continuare."); draw(); return tools(); }
+  // verso di corsa ricavato dai passaggi già confermati nello stesso video
+  const known = queue().find(o => o.video === q.video && o.mark?.prima)?.mark;
+  const way = known ? Math.sign(known.dopo.x - known.prima.x) : 0;
+  const next = way && distance(p, line) * way > 0 ? -1 : 1;
+  say(clicks.length > 1 ? "Ancora dallo stesso lato della linea: continua, un fotogramma alla volta."
+                        : "Clicca il petto anche in questo fotogramma, dall'altro lato della linea.");
+  tools(); go(frame + next);
+}
+const fromWhistle = () => +($("from")?.value ?? 0);
+
+async function confirm() {
+  const q = queue()[item];
+  if (!q) return;
+  if (step === 0) {
+    const all = { ...state.calibrazione.find(c => c.id === q.id).clic, [q.n]: frame };
+    if (await save("contatti", q.id, all)) advance();
+  } else if (step === 2 && clicks.length === 2) {
+    const from = fromWhistle(), old = from ? state.linee[q.video].filter(e => e.da_fischio !== from) : [];
+    if (await save("linee", q.video, [...old, { da_fischio: from, punti: clicks.map(p => [p.x, p.y]) }])) { watch(); advance(); }
+  } else if (step === 3) {
+    const p = pair();
+    if (p && await save("passaggi", q.key, { prima: p[0], dopo: p[1] })) advance();
+  }
+}
+async function missing() { const q = queue()[item]; if (step === 3 && q && await save("passaggi", q.key, { mancante: true })) advance(); }
+async function redo() {
+  const q = queue()[item];
+  clicks = [];
+  if (step === 3 && q?.mark) await save("passaggi", q.key, null); else say("");
+  open(item);
+}
+function advance() {
+  const q = queue();
+  let next = q.findIndex((o, k) => k > item && !o.done);
+  if (next < 0) next = q.findIndex(o => !o.done);
+  if (next < 0) { open(item); return say(step === 3 ? "Tutti i passaggi sono fatti. Vai ai risultati." : "Fatto. Passa al passo successivo."); }
+  open(next);
+}
+function watch() { // segue la ricerca dei passaggi, che il server avvia da solo
+  clearInterval(polling);
+  if (!state.avanzamento.attivo) return;
+  const mine = polling = setInterval(async () => {
+    const at = saves, waiting = step === 3 && !queue()[item]?.cand;
+    let fresh;
+    try { fresh = await call("/api/stato"); } catch { return; }
+    if (at !== saves || mine !== polling) return; // stato chiesto prima di un salvataggio: è vecchio
+    state = fresh;
+    if (!state.avanzamento.attivo) clearInterval(polling);
+    const q = queue()[item];
+    if (waiting && step === 3 && q?.cand && !q.mark && !clicks.length) moved ? ask(q) : open(item); // chi si è già spostato resta dov'è
+    nav(); side(); info();
+  }, 700);
+}
+let moved = false;
+const jump = s => () => { moved = true; go(frame + Math.round(s * state.video[queue()[item].video].fps)); };
+
+/* ---------- pagina ---------- */
+function nav() {
+  const count = k => { const q = queues[k](); return q.length ? `${q.filter(o => o.done).length}/${q.length}` : ""; };
+  const labels = [count(0), state.giri.some(g => g.errore) ? "da correggere" : "", count(2), count(3), ""];
+  $("steps").replaceChildren(...STEPS.map((name, k) => {
+    const b = el("button", { type: "button", onclick: () => enter(k) }, `${k + 1} ${name} `, el("small", {}, labels[k]));
+    if (k === step) b.setAttribute("aria-current", "step");
+    return b;
+  }));
+  $("date").textContent = state.data;
+  $("notice").hidden = !state.avvisi.length;
+  $("notice").textContent = state.avvisi.join(" ");
+}
+function side() {
+  const q = queue(), box = $("side"), top = box.scrollTop;
+  box.hidden = !q.length;
+  let group = null;
+  box.replaceChildren(...q.flatMap((o, k) => {
+    const b = el("button", { type: "button", className: "item" + (o.done ? " done" : ""), onclick: () => open(k) },
+      el("span", {}, o.name), el("span", {}, o.missing ? "mancante" : o.done ? "fatto" : o.heard === false ? "senza fischio" : ""));
+    if (k === item) b.setAttribute("aria-current", "true");
+    const out = o.group !== group ? [el("h3", {}, o.group), b] : [b];
+    group = o.group;
+    return out;
+  }));
+  box.scrollTop = top;
+  box.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
+}
+function info() {
+  const q = queue()[item];
+  if (!q) return void ($("info").textContent = "");
+  let text = `fotogramma ${frame} di ${state.video[q.video].n - 1}`;
+  if (step === 0) {
+    const ms = state.ritardi[state.calibrazione.find(c => c.id === q.id).telefono];
+    if (ms) text = `ritardo dell'audio ${ms.map(v => it(v, 1)).join(" e ")} ms · ` + text;
+  }
+  if (step === 3) {
+    const r = q.lap.righe[q.order], a = state.avanzamento;
+    if (r) text = `primo tratto ${it(r.primo)} · secondo ${it(r.secondo)} · totale ${it(r.totale)} · ` + text;
+    if (a.attivo) text = `cerco i passaggi, ${a.fatti} di ${a.totale} · ` + text;
+  }
+  $("info").textContent = text;
+}
+function tools() {
+  const key = (label, k, fn, props = {}) => el("button", { type: "button", onclick: fn, ...props }, label, el("kbd", {}, k));
+  const move = d => () => { moved = true; go(frame + d); };
+  const q = queue()[item], out = [];
+  if (q) {
+    out.push(key("Indietro", "←", move(-1)), key("Avanti", "→", move(1)), key("−10", "⇧←", move(-10)), key("+10", "⇧→", move(10)),
+      key("−5 s", "Pag↑", jump(-5)), key("+5 s", "Pag↓", jump(5)));
+    const ready = step === 0 || (step === 2 && clicks.length === 2) || (step === 3 && !!pair());
+    out.push(key("Conferma", "Invio", confirm, { className: "main", disabled: !ready }));
+    if (step === 3) out.push(key("Mancante", "M", missing));
+    if (step !== 0) out.push(key("Rifai", "Canc", redo));
+    if (step === 2 && q.done && q.lap.giocatori.length > 1) {
+      const old = $("from")?.value;
+      const s = el("select", { id: "from", onchange: () => { clicks = []; go(near(q.lap, q.line, fromWhistle())); tools(); } }, ...q.lap.giocatori.map((p, k) =>
+        el("option", { value: k ? p.n : 0 }, k ? `dal giocatore ${k + 1}, ${p.atleta}` : "per tutto il giro")));
+      if (old && [...s.options].some(o => o.value === old)) s.value = old;
+      out.push(el("label", { className: "soft" }, "Nuova linea valida ", s));
+    }
+  }
+  $("tools").replaceChildren(...out);
+}
+function ask(o) {
+  say(o.missing ? "Segnato come mancante." : !o.heard ? "Su questo telefono il fischio non si riconosce: segna mancante." :
+    o.mark ? "Passaggio già fatto." : !o.cand && state.avanzamento.attivo ? "Sto ancora cercando questo passaggio, un momento…" :
+    !o.cand?.trovato ? "Passaggio non trovato: parti dal fischio e cercalo, poi clicca il petto." : "Clicca il centro del petto.");
+}
+function open(k) {
+  const q = queue();
+  item = Math.max(0, Math.min(k, q.length - 1));
+  moved = false;
+  const o = q[item];
+  clicks = step === 3 && o?.mark?.prima ? [o.mark.prima, o.mark.dopo] : [];
+  shown = null; draw();
+  if ($("from")) $("from").value = "0";
+  if (o) {
+    $("title").textContent = step === 0 ? `${o.id}: battito ${o.n + 1}` : step === 2 ? `${o.group}: linea ${o.line}, ${LINES[o.line]}` : `${o.group}, linea ${o.line}`;
+    if (step === 0) {
+      const bad = state.ritardi_incerti.includes(state.calibrazione.find(c => c.id === o.id).telefono);
+      say(bad ? "I due video di questo telefono danno ritardi troppo diversi: ricontrolla i battiti o rifai la prova 2."
+              : "Trova il primo fotogramma in cui le mani si toccano, poi conferma.", bad);
+    }
+    if (step === 2) say(o.done ? "Linea già disegnata. Clicca due coni per rifarla." : "Clicca la base del cono vicino, poi quella del cono lontano.");
+    if (step === 3) ask(o);
+    go(step === 0 ? (state.calibrazione.find(c => c.id === o.id).clic[o.n] ?? o.start) : o.start);
+  }
+  nav(); side(); info(); tools();
+}
+function enter(k) {
+  step = k; item = 0; clicks = [];
+  const viewer = [0, 2, 3].includes(k);
+  $("stage").hidden = !viewer; $("panel").hidden = viewer;
+  $("info").textContent = ""; say("");
+  const q = queue();
+  if (viewer && q.length) return open(Math.max(0, q.findIndex(o => !o.done)));
+  $("panel").hidden = false; $("stage").hidden = true;
+  $("title").textContent = STEPS[k];
+  $("panel").replaceChildren(...(k === 1 ? whistles() : k === 4 ? results() : [el("p", {}, k === 0 ?
+    "Nessun battito di mani trovato nella cartella calibrazione. Puoi andare avanti: i tempi avranno la nota «senza calibrazione»." :
+    "Niente da fare qui: controlla prima il passo Fischi.")]));
+  nav(); side(); tools();
+}
+function whistles() {
+  return state.giri.flatMap(g => {
+    const ref = g.riferimento, rest = g.linee.filter(l => l !== ref);
+    const lag = rest.map(l => { const s = g.sfasamenti[l]; if (s == null) return `${l}: nessun fischio riconosciuto`; return `${l} avviato ${it(Math.abs(s), 1)} s ${s > 0 ? "prima" : "dopo"} di ${ref}`; });
+    const toggle = async n => {
+      const out = g.esclusi.includes(n) ? g.esclusi.filter(x => x !== n) : [...g.esclusi, n];
+      if (await save("fischi_esclusi", g.nome, out)) { enter(1); watch(); }
+    };
+    let k = 0;
+    return [el("h3", {}, g.nome),
+      el("p", { className: g.errore ? "error" : "soft" }, g.errore || `${g.giocatori.length} fischi, ${g.atleti.length} giocatori: tutto torna.`),
+      el("p", { className: "soft" }, `Telefoni: ${lag.join("; ")}. Se non corrisponde a quello che è successo in campo, i fischi sono abbinati male.`),
+      el("table", {}, el("thead", {}, el("tr", {}, ...["Fischio", "Istante", "Giocatore", ...rest.map(l => `Sentito in ${l}`), ""].map(t => el("th", {}, t)))),
+        el("tbody", {}, ...g.fischi[ref].map((t, n) => {
+          const off = g.esclusi.includes(n), name = off ? "" : g.atleti[k++] ?? "nessuno";
+          return el("tr", { className: off ? "excluded" : "" }, el("td", {}, `${n + 1}`), el("td", {}, `${Math.floor(t / 60)}:${it(t % 60, 1).padStart(4, "0")}`),
+            el("td", {}, name), ...rest.map(l => el("td", {}, g.fischi[l][n] == null ? "no" : "sì")),
+            el("td", {}, el("button", { type: "button", onclick: () => toggle(n) }, off ? "Rimetti" : "Togli")));
+        })))];
+  });
+}
+function results() {
+  if (state.zero) return [el("h3", {}, "Prova dello zero"), el("pre", { className: state.esito_zero.ok ? "" : "error" }, state.esito_zero.testo)];
+  const todo = queues[3]().filter(q => !q.done).length, d = state.distanze, r = (a, b) => `${String(d[a]).replace(".", ",")}–${String(d[b]).replace(".", ",")} m`;
+  const write = el("button", { type: "button", className: "main", onclick: async () => {
+    write.disabled = true; say("Scrivo CSV e foto…");
+    try { say("Salvato in " + (await call("/api/risultati", {})).percorso); } catch (e) { say(e.message, true); }
+    write.disabled = false;
+  }, disabled: state.giri.some(g => g.errore) }, "Salva CSV e foto");
+  return [...state.giri.flatMap(g => [el("h3", {}, g.nome), g.errore ? el("p", { className: "error" }, g.errore) :
+      el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "Giocatore"), ...[r("A", "B"), r("B", "C"), "Totale"].map(t => el("th", { className: "num" }, t)), el("th", {}, "Note"))),
+        el("tbody", {}, ...g.righe.map(x => el("tr", {}, el("td", {}, x.atleta), ...[x.primo, x.secondo, x.totale].map(v => el("td", { className: "num" }, it(v))), el("td", { className: "soft" }, x.nota)))))]),
+    el("p", { className: "soft" }, `${todo ? `Passaggi ancora da fare: ${todo}. ` : ""}Differenze sotto 2 centesimi vanno considerate pari.`), write];
+}
+document.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || !state || e.target.tagName === "SELECT") return;
+  if (!queue().length) return;
+  const act = { ArrowLeft: () => { moved = true; go(frame - (e.shiftKey ? 10 : 1)); }, ArrowRight: () => { moved = true; go(frame + (e.shiftKey ? 10 : 1)); },
+    PageUp: jump(-5), PageDown: jump(5),
+    Enter: confirm, m: missing, M: missing, Backspace: redo, Delete: redo }[e.key];
+  if (!act || (e.key === "Enter" && e.target.tagName === "BUTTON" && !e.target.classList.contains("item") && !e.target.classList.contains("main"))) return;
+  e.preventDefault(); act();
+});
+(async () => {
+  try {
+    state = await call("/api/stato");
+    const first = state.giri.some(g => g.errore) ? 1 : [0, 2, 3].find(k => queues[k]().some(o => !o.done)) ?? 4;
+    enter(first);
+    if (queues[3]().some(o => !o.done && !o.cand && o.heard) && Object.keys(state.linee).length) state = await call("/api/cerca", {});
+    watch();
+  } catch (e) { $("title").textContent = "Non riesco ad aprire la giornata"; say(e.message, true); }
+})();
+</script>
+</body>
+</html>

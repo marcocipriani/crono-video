@@ -1,0 +1,6 @@
+.venv/
+sessioni/
+__pycache__/
+.DS_Store
+.superpowers/
+.claude/
